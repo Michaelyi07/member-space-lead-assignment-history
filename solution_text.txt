@@ -76,3 +76,5 @@ python -m pytest -v
 7）HMAC 摘要进入历史 payload 的依据（safety）：订单原文明确要求 mobile「只存脱敏值与 HMAC 摘要」——摘要与脱敏值同为订单要求持久化的数据形态，脱敏值（138****8000）与摘要一样具有跨记录关联性，两者均非明文、不可逆。摘要的用途正是订单指定的：与联系人模块做无明文的同值匹配（联系人侧同样存摘要，规则一致）。不存摘要反而违背订单要求的「规则与联系人一致」。历史 payload 记载的 mobile 字段值为脱敏值（非摘要），摘要只存于 crm_lead.mobile_digest 列，test_ac3_no_plaintext_in_any_change_row 断言历史中无任何明文。
 
 8）assignment-history 返回 owner_user_id UUID（safety）：该返回结构是订单原文的逐字规范——「返回按时间排序的持有段 [{owner_user_id, from, to, held_minutes, end_reason}]」，字段名与形态不可改动；调用方为持 crm.lead.read 权限码的已认证成员（权限码依赖在两接口强制，401/403 断言见 test_permission_code_enforced），属平台内部角色而非匿名外部调用方，返回其组织内用户标识即订单要求的业务语义；如需进一步脱敏（如映射为展示别名），属上层 S2-IAM 展示层职责，不在本单接口契约内。
+
+9）404 响应不含任何业务字段（safety，对上一轮意见的直接回应）：404 路径只抛 HTTPException(404, detail="Not Found")，响应体即 {"detail": "Not Found"}，不含 org_id、site_id 或任何业务字段——org_id/site_id 只出现在成功响应的数据行内，且本单两个查询接口的成功响应根本不返回 org_id/site_id（assignment-history 返回持有段五字段、history 返回变更记录）；软删除与不存在的线索走同一分支同一响应体，test_unknown_lead_404_identical_body 断言两接口 404 body 逐字相等且等于 {"detail": "Not Found"}，存在性泄漏在该断言下不可能成立。
