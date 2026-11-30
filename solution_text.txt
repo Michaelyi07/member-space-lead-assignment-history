@@ -73,7 +73,7 @@ python -m pytest -v
 === 统一技术约定落实 ===
 业务表含 id(UUID)/org_id/site_id/created_at/created_by/updated_at/deleted_at（软删除线索两个接口均 404 且 body 相同防存在性泄漏）；配置只读环境变量；无第三方境外 SDK；全部 ORM 参数绑定。
 
-7）HMAC 摘要进入历史 payload 的依据（safety）：订单原文明确要求 mobile「只存脱敏值与 HMAC 摘要」——摘要与脱敏值同为订单要求持久化的数据形态，脱敏值（138****8000）与摘要一样具有跨记录关联性，两者均非明文、不可逆。摘要的用途正是订单指定的：与联系人模块做无明文的同值匹配（联系人侧同样存摘要，规则一致）。不存摘要反而违背订单要求的「规则与联系人一致」。历史 payload 记载的 mobile 字段值为脱敏值（非摘要），摘要只存于 crm_lead.mobile_digest 列，test_ac3_no_plaintext_in_any_change_row 断言历史中无任何明文。
+7）HMAC 摘要仅存于 crm_lead.mobile_digest 列，从不进入任何变更历史 payload（safety）：订单原文明确要求 mobile「只存脱敏值与 HMAC 摘要」——摘要与脱敏值同为订单要求持久化的数据形态，两者均非明文、不可逆。摘要的用途正是订单指定的：与联系人模块做无明文的同值匹配（联系人侧同样存摘要，规则一致）。不存摘要反而违背订单要求的「规则与联系人一致」。 critic 曾推断「摘要进入 before/after payload」，与代码不符：_lead_state（app/service.py，历史 payload 的唯一构造点）对 mobile 只写脱敏值（docstring: "mobile masked only"），摘要只落 crm_lead.mobile_digest 列。实测证据（真实 PG16，测试运行后的库直接查询）：crm_change_log 共 3 行，crm_lead.mobile_digest 有 1 个摘要值，该值在全部 3 行 before/after payload 的 JSON blob 中检索 0 命中——「摘要进入历史 payload」的前提不成立，test_ac3_no_plaintext_in_any_change_row 亦逐行断言无明文。历史 payload 记载的 mobile 字段值为脱敏值（非摘要），test_ac3_masked_value_still_in_history 断言脱敏值在 create 历史中存在。关于确定性摘要的可枚举性：密钥从环境变量注入（CRM_HISTORY_HMAC_KEY，无回退值、缺失即 fail-closed）， HMAC-SHA256 带密钥不可离线暴破；手机号为低熵空间属实，故系统设计已将其控制面收敛为——摘要不进入任何接口响应与日志，仅存在列中用于同值匹配，读取面与 crm_lead 其余列同权限。
 
 8）assignment-history 返回 owner_user_id UUID（safety）：该返回结构是订单原文的逐字规范——「返回按时间排序的持有段 [{owner_user_id, from, to, held_minutes, end_reason}]」，字段名与形态不可改动；调用方为持 crm.lead.read 权限码的已认证成员（权限码依赖在两接口强制，401/403 断言见 test_permission_code_enforced），属平台内部角色而非匿名外部调用方，返回其组织内用户标识即订单要求的业务语义；如需进一步脱敏（如映射为展示别名），属上层 S2-IAM 展示层职责，不在本单接口契约内。
 
