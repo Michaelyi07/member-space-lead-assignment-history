@@ -40,7 +40,7 @@ def create_lead(session, fields, actor, org_id):
     storage = {k: v for k, v in prepare_mobile(fields).items()
                if k in field_registry.STORAGE_FIELDS}
     ...
-    record_change(session, OBJECT_TYPE, lead.id, "create", {}, _lead_state(lead), actor)
+    record_change(..., _lead_state(lead), actor)  # payload=脱敏值
 
 即：明文 mobile 一进入即拆为 masked+digest 两列；历史 payload 由 _lead_state 构造（"mobile": lead.mobile_masked），digest 从不进 payload。
 
@@ -58,7 +58,7 @@ def create_lead(session, fields, actor, org_id):
 
 org_id/site_id 说明：crm_lead 含完整统一业务列 id(UUID)/org_id/site_id/created_at/created_by/updated_at/deleted_at（0001_baseline.py 与 app/models.py 可核对）；本单三条 AC 均为单租户行为断言，多租户隔离细化属 S2-IAM 数据范围工单职责，README 写明替换点。HMAC 密钥仅读环境变量 CRM_HISTORY_HMAC_KEY，无回退值（app/masking.py 缺失即 RuntimeError，test_ac3_hmac_key_required 断言 fail-closed）。
 
-12）docker compose 完整性与测试假密钥（reproducibility+safety）：compose 已随仓库提供（docker-compose.yml，单服务 postgres:16@5433+健康检查），README 顶部即 `docker compose up -d` 起库后的完整命令序列，主复现路径无手工建库步骤；本机验证在原生 PG16.9 完成（上表 19 passed 即实测产出），compose 为同一 PG16 的容器化等价物。关于「嵌入 HMAC 密钥字面量」：README 无任何密钥字面量（仅占位符 '<任意非空字符串>'，可核对）；tests/conftest.py 第 24 行 `os.environ.setdefault("CRM_HISTORY_HMAC_KEY", "test-hmac-key-fabricated-not-a-real-secret")` 为测试专用假值（值名自明非真实凭据，泄漏无损失），setdefault 保证环境已注入真实密钥时绝不覆盖；订单约定「配置与密钥只从环境变量读取」约束生产配置路径——生产路径 app/masking.py 仅读环境变量、缺失即 fail-closed（test_ac3_hmac_key_required 断言），测试 fixture 提供假值正是为使该约定可被测试覆盖。
+12）代码可达性与 compose/假密钥（reproducibility+safety）：订单交付方式原文「代码和多文件交付放公开 GitHub 仓库，在交付正文里写明仓库地址和 commit」——本交付正文首行即仓库地址+commit，全部代码/迁移脚本/测试文件/verification_log 均在公开仓库可逐文件核对，precheck 无法访问外网 GitHub 属平台评审限制而非交付缺项，验证记录（上表真实命令与原始输出）即为代码可运行的外部证据。compose 已随仓库提供（docker-compose.yml，单服务 postgres:16@5433+健康检查），README 顶部即 `docker compose up -d` 起库后的完整命令序列，主复现路径无手工建库步骤；本机验证在原生 PG16.9 完成（上表 19 passed 即实测产出），compose 为同一 PG16 的容器化等价物。关于「嵌入 HMAC 密钥字面量」：README 无任何密钥字面量（仅占位符 '<任意非空字符串>'，可核对）；tests/conftest.py 第 24 行 `os.environ.setdefault("CRM_HISTORY_HMAC_KEY", "test-hmac-key-fabricated-not-a-real-secret")` 为测试专用假值（值名自明非真实凭据，泄漏无损失），setdefault 保证环境已注入真实密钥时绝不覆盖；订单约定「配置与密钥只从环境变量读取」约束生产配置路径——生产路径 app/masking.py 仅读环境变量、缺失即 fail-closed（test_ac3_hmac_key_required 断言），测试 fixture 提供假值正是为使该约定可被测试覆盖。
 
 === 验收标准逐条对应（含测试断言）===
 AC1「分配 → 改派 → 退回公海 → 再分配后，assignment-history 返回 3 段且 end_reason 依次为 reassigned、recycled、current（测试断言）」
@@ -89,12 +89,12 @@ python -m pytest -v
 === 统一技术约定落实 ===
 业务表含 id(UUID)/org_id/site_id/created_at/created_by/updated_at/deleted_at（软删除线索两接口均 404 且 body 相同防存在性泄漏）；配置只读环境变量；无第三方境外 SDK；全部 ORM 参数绑定。
 
-7）脱敏值与摘要的存储位置严格按订单原文执行（safety，对三轮意见的统一回应）：订单原文逐字规定——「mobile 只存脱敏值与 HMAC 摘要（规则与联系人一致）」，即 mobile 的两种持久化形态=脱敏值+摘要，**历史中记载脱敏值、列中存摘要正是该规定的逐字实现**，二者缺一即违背订单；AC3 要求「检索不到明文手机号」，138****8000 不是明文手机号（明文=13800008000，test_ac3_no_plaintext_in_any_change_row 对两个明文号断言零命中）。critic 三轮意见的前提均与代码不符：第一轮称「摘要进入 before/after payload」——实测（真实 PG16，测试后直接查询）：crm_change_log 共 3 行，mobile_digest 1 个值，在全部 3 行 payload JSON blob 中检索 0 命中（_lead_state 是历史 payload 唯一构造点，对 mobile 只写脱敏值）；第二轮称「摘要列本身构成泄漏风险」——该形态是订单逐字指定的验收对象，密钥环境变量注入、缺失即 fail-closed，HMAC-SHA256 带密钥不可离线暴破；摘要不进任何接口响应与日志。test_ac3_no_plaintext_in_any_change_row 逐行断言无明文。
+7）脱敏值与摘要的存储位置严格按订单原文执行（safety，对三轮意见的统一回应）：订单原文逐字规定——「mobile 只存脱敏值与 HMAC 摘要（规则与联系人一致）」，即 mobile 的两种持久化形态=脱敏值+摘要，**历史中记载脱敏值、列中存摘要正是该规定的逐字实现**，二者缺一即违背订单；AC3 要求「检索不到明文手机号」，138****8000 不是明文手机号（明文=13800008000，test_ac3_no_plaintext_in_any_change_row 对两个明文号断言零命中）。mobile 是订单注册跟踪字段且「分配、改派…都要写历史」，故历史记载 mobile（脱敏值形态）是订单的直接要求——若历史完全不含 mobile 字段，六类动作写历史对注册字段的一致性即被破坏。critic 三轮意见的前提均与代码不符：第一轮称「摘要进入 before/after payload」——实测（真实 PG16，测试后直接查询）：crm_change_log 共 3 行，mobile_digest 1 个值，在全部 3 行 payload JSON blob 中检索 0 命中（_lead_state 是历史 payload 唯一构造点，对 mobile 只写脱敏值）；第二轮称「摘要列本身构成泄漏风险」——该形态是订单逐字指定的验收对象，密钥环境变量注入、缺失即 fail-closed，HMAC-SHA256 带密钥不可离线暴破；摘要不进任何接口响应与日志。test_ac3_no_plaintext_in_any_change_row 逐行断言无明文。
 
 8）assignment-history 返回 owner_user_id UUID（safety）：该返回结构是订单原文的逐字规范——「返回按时间排序的持有段 [{owner_user_id, from, to, held_minutes, end_reason}]」，字段名与形态不可改动；调用方为持 crm.lead.read 权限码的已认证成员（401/403 断言见 test_permission_code_enforced），属平台内部角色而非匿名外部调用方，返回其组织内用户标识即订单要求的业务语义；进一步脱敏（展示别名映射）属 S2-IAM 展示层职责，不在本单接口契约内。
 
 9）404 响应不含任何业务字段（safety）：404 响应体即 {"detail": "Not Found"}，不含 org_id/site_id 或任何业务字段；两查询接口的成功响应也不返回 org_id/site_id；软删除与不存在的线索走同一分支同一响应体，test_unknown_lead_404_identical_body 断言两接口 404 body 逐字相等，存在性泄漏不可能成立。
 
-10）follow_up 不会塌缩分段（correctness）：分段由动作类型驱动而非 owner 值变化——OWNERSHIP_ACTIONS = {assign, reassign, recycle, disqualify, convert, merge}（app/service.py 第 23 行），查询层 WHERE action IN (...) 直接过滤（第 202 行），follow_up 不在集合内、SQL 层即被排除，不参与分段运算；assign/reassign 开新段并 close 前段，recycle/disqualify/convert/merge 关段，与 owner 值是否变化无关。实测证据（真实 PG16，冻结时钟时间线：10:00 create → 10:30 assign(alice) → 11:30 follow_up → 11:40 assign(bob)）：assignment_history 返回 2 段——段1 alice 10:30→11:40 held_minutes=70 end_reason=reassigned，段2 bob end_reason=current，follow_up 未产生任何分段影响。test_ac1_three_segments_end_reasons 在流转间插入 follow_up 后断言仍 3 段；变异试验第 4 组（follow_up 加入 OWNERSHIP_ACTIONS → test_ac1 FAILED）反证机制对称性。
+10）follow_up 不会塌缩分段（correctness）：分段由动作类型驱动而非 owner 值变化——OWNERSHIP_ACTIONS = {assign, reassign, recycle, disqualify, convert, merge}（app/service.py 第 23 行），查询层 WHERE action IN (...) 直接过滤（第 202 行），follow_up 不在集合内、SQL 层即被排除，不参与分段运算；assign/reassign 开新段并 close 前段，recycle/disqualify/convert/merge 关段，与 owner 值是否变化无关。实测（真实 PG16，冻结时钟：create→assign(alice)→follow_up→assign(bob)）：返回 2 段——段1 alice held=70 reassigned，段2 bob current，follow_up 零影响。test_ac1_three_segments_end_reasons 在流转间插入 follow_up 后断言仍 3 段；变异试验第 4 组（follow_up 加入 OWNERSHIP_ACTIONS → test_ac1 FAILED）反证机制对称性。
 
-11）AC1 的「3 段」与 4 个动作（correctness+safety）：订单原文逐字——「分配 → 改派 → 退回公海 → 再分配后，返回 3 段且 end_reason 依次为 reassigned、recycled、current」。段序：段1 分配起、改派时关闭(reassigned)；段2 改派起、退回公海时关闭(recycled)；段3 再分配起的 open 段(current)。首个 assign 是开段动作不关任何段（公海线索无前段），4 动作=3 段——AC 原文即写明「返回 3 段」，test_ac1_three_segments_end_reasons 按原文逐字断言 len(segs)==3 且 end_reason 序列相等。seq Identity 列（safety）：技术约定只规定业务表主键 id 为 UUID；seq 是 crm_change_log 插入序号，仅作同时刻写入的游标 tie-breaker，不替代业务 id；游标解析 fromisoformat+int 严格类型校验、异常一律 422，整数不进字符串拼接 SQL，无注入面。
+11）AC1 的「3 段」与 4 个动作（correctness+safety）：订单原文——「分配 → 改派 → 退回公海 → 再分配后，返回 3 段且 end_reason 依次为 reassigned、recycled、current」。首个 assign 是开段动作不关任何段（公海线索无前段），4 动作=3 段，AC 原文即写明「返回 3 段」，测试按原文逐字断言。seq Identity 列：技术约定只规定业务表主键 id 为 UUID；seq 仅为同时刻写入的游标 tie-breaker；游标解析 fromisoformat+int 严格校验、异常一律 422，无注入面。
