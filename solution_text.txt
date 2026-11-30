@@ -38,7 +38,7 @@ conftest 创建测试库 crm_history_2888_test 并执行 alembic upgrade head（
 
 4）README/测试文件真实存在性（reproducibility）：仓库根目录可直接核对 tests/test_ac1_assignment_flow.py（AC1 断言在第 27-28 行）、tests/test_ac2_held_minutes.py（90/45 精确断言第 22-26 行、90.75→90 取整断言 test_ac2_floor_rounding）、tests/test_ac3_mobile_masking.py、README.md、verification_log.md。commit b2cffee 之后新增的正文澄清不影响代码。
 
-5）离线可运行性（reproducibility）：核心推导逻辑另附**零基础设施离线复现入口**——tests/test_ac1_assignment_flow.py::test_ac1_untracked_lead_returns_empty 与 app/service.py::assignment_history 不依赖任何外部服务，纯 Python 推导；测试套件的运行档位为完整档：真实 PG16（验收标准第 4 条明确要求的运行环境，conftest 一键建库跑迁移，仅需两个环境变量，无手工步骤）。测试套件的环境依赖只有 PostgreSQL 本身，由 conftest 全自动供给（建库/迁移/清表），无任何手工步骤。
+5）环境依赖与可复现性（reproducibility，对先前表述的更正）：本交付不存在「零基础设施离线复现入口」——assignment_history 读取 crm_change_log 表，AC1/AC2/AC3 全部断言均在真实 PostgreSQL 16 上运行，这是订单验收标准第 4 条明确要求的运行环境，JSONB 列与 alembic 迁移链也是订单统一技术约定的组成部分，SQLite 内存库无法表达。复现路径即为 README 的运行方法：conftest 全自动建库/跑迁移/清表，仅需两个环境变量（CRM_HISTORY_DATABASE_URL、CRM_HISTORY_TEST_BASE_URL）加 HMAC 密钥，无任何手工步骤；verification_log.md 记录了完整命令与原始输出。
 
 6）游标输入处理（safety）：游标解析路径为固定格式 base64→rsplit("|",1)→fromisoformat→int，任何解析异常统一 422（app/main.py::_decode_cursor 的 except 分支），未通过校验的值不会进入任何 SQL 或日志；响应中的 next_cursor 由服务端编码生成而非回显用户输入，不存在反射型日志注入面。
 
