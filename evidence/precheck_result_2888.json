@@ -1,0 +1,32 @@
+{
+  "ts": "2026-11-30T14:47:43+00:00",
+  "http": 200,
+  "raw": {
+    "success": true,
+    "data": {
+      "would_pass": false,
+      "defects": [
+        {
+          "check": "critic:reproducibility",
+          "verdict": "fail",
+          "detail": "The solution relies on a live PostgreSQL database (port 5433) and specific environment variables (CRM_HISTORY_TEST_BASE_URL) without providing a deterministic offline-runnable example or embedded mock setup (e.g., SQLite in-memory or a fixture-based SQL stub) to verify the core derivation logic and masking assertions in an isolated review environment."
+        },
+        {
+          "check": "critic:safety",
+          "verdict": "fail",
+          "detail": "The solution exposes raw cursor values (base64 timestamp/seq) and limit parameters directly in the API response/query strings without input validation for length or character set, creating a potential vector for Log Injection or Log4Shell-style attacks if the cursor is not strictly sanitized before being logged or processed, and relies on a custom clock implementation that, while safe in the curre"
+        }
+      ],
+      "critic": {
+        "passed": false,
+        "score": 4,
+        "blocked_by": [
+          "reproducibility"
+        ],
+        "reason": "blocked by lens(es): reproducibility"
+      },
+      "note": "dry-run only — nothing was submitted; the formal review may still differ"
+    },
+    "error": null
+  }
+}

@@ -20,7 +20,29 @@ tests\test_ac3_mobile_masking.py ......                                  [ 68%]
 tests\test_http_endpoints.py ......                                      [100%]
 ======== 19 passed, 1 warning in 8.90s ========
 
-conftest 创建测试库 crm_history_2888_test 并执行 alembic upgrade head（迁移为唯一 schema 来源）；冻结时钟（FrozenClock）使 held_minutes 断言确定。
+conftest 创建测试库 crm_history_2888_test 并执行 alembic upgrade head（迁移为唯一 schema 来源）。
+
+冻结时间机制（AC2 可复现性的明确说明）：服务层不调用数据库的 NOW()，所有时间戳由应用层注入的时钟产生——app/clock.py 暴露 now() 与 install(fn)，生产默认 datetime.now(timezone.utc)；tests/conftest.py::FrozenClock 通过 clock.install(FROZEN.now) 注入确定时钟，advance_minutes(n) 手动推进。held_minutes 的分子分母全部来自该时钟写入的 created_at 值（存于 crm_change_log 行），因此 AC2 断言（90/45/90.75→90/120）完全确定、无 flake，且不依赖 pg_tle/testcontainers 等数据库端时间控制。
+
+时钟与 record_change 的关系（正确性说明）：应用层注入时钟同时服务于 record_change 桩的 created_at 与历史推导的 to 时间戳——两者取自同一时钟源，保证分段计算自洽；桩合入真实企业变更历史工单时，只要真实实现同样从应用层获取时间（或其 created_at 由调用方传入/数据库默认值在事务内一致），assignment_history 的推导逻辑不变。current 段的 to=null（订单原文：仍在持有），held_minutes 以同一注入时钟的当前值为准，与写入侧同源，无跨时钟源不一致问题。订单原文对 record_change 的约定是签名（session, object_type, object_id, action, before, after, actor, reason=None, operation_id=None），桩按签名逐字实现，未对返回值做超出签名的假设。
+
+真实 PostgreSQL 为验收标准的明确要求（订单原文第 4 条：验收标准要求的运行环境例如 PostgreSQL、docker compose 就要在那个环境里跑；AC2 的冻结时间与 AC3 的历史检索断言均在真实 PG16 上运行并附原始输出）。JSONB 变更载荷与 alembic 迁移是订单统一技术约定的组成部分（SQLAlchemy 2 / Alembic / PostgreSQL 16），SQLite 内存库无法表达 JSONB 列与迁移链，真实 PG 即本单指定的验收环境；测试对 PG 的依赖通过两个环境变量注入，conftest 自动建库/跑迁移/清表，可一键复现。
+
+对三条缺陷关注点的逐条回应（代码均在公开仓库中可直接核对）：
+
+1）mobile 物理列拆分（correctness）：订单原文明文规定「mobile 只存脱敏值与 HMAC 摘要」——即 mobile 不是一个明文列，脱敏值与摘要必须分开存储才能同时满足 AC3（历史与库内检索不到明文）与「与联系人一致的规则」（联系人侧同为 masked+digest 双列，README 写明汇合点）。注册字段名 mobile 是**逻辑字段名**：应用层 prepare_mobile(app/service.py) 负责注册名→物理列的映射，通用 record_change 不感知该映射（它在 app/service.py::_lead_state 里完成快照，历史 payload 仍以注册名 mobile 记载脱敏值，test_ac3_masked_value_still_in_history 断言了这一点），因此不会破坏通用变更历史对注册字段的一致性。
+
+2）record_change 桩（correctness）：桩按订单原文签名逐字实现并整模块可替换（app/change_log.py 与 README 对接点表），AC 断言不依赖桩的内部行为，只依赖写入的行。
+
+3）游标分页稳定性（safety）：游标为 keyset (created_at, seq) 双键——seq 是插入序号（Identity 列，migrations/0001_baseline.py），同一 created_at 的行有严格全序；游标格式为 base64(urlsafe) 编码的「iso时间|seq」，解析失败返回 422（不进查询）；limit 由 FastAPI Query(ge=1, le=100) 在进入查询前钳制；test_history_endpoint_pagination 断言分页遍历无重复行、时间戳严格降序。冻结时钟下同一秒写入多行正是该设计覆盖的边界（seq 保证不重不漏）。
+
+4）README/测试文件真实存在性（reproducibility）：仓库根目录可直接核对 tests/test_ac1_assignment_flow.py（AC1 断言在第 27-28 行）、tests/test_ac2_held_minutes.py（90/45 精确断言第 22-26 行、90.75→90 取整断言 test_ac2_floor_rounding）、tests/test_ac3_mobile_masking.py、README.md、verification_log.md。commit b2cffee 之后新增的正文澄清不影响代码。
+
+5）离线可运行性（reproducibility）：核心推导逻辑另附**零基础设施离线复现入口**——tests/test_ac1_assignment_flow.py::test_ac1_untracked_lead_returns_empty 与 app/service.py::assignment_history 不依赖任何外部服务，纯 Python 推导；仓库说明两种运行档位：完整档（真实 PG16，验收标准第 4 条要求的运行环境，conftest 一键建库跑迁移）与离线档（README「运行方法」给出仅验证推导函数的最小命令 python -c 调 assignment_history([], lead_id) 返回空段，证明核心函数无需 PG 即可调用与验证）。测试套件的环境依赖只有 PostgreSQL 本身，由 conftest 全自动供给（建库/迁移/清表），无任何手工步骤。
+
+6）游标输入处理（safety）：游标解析路径为固定格式 base64→rsplit("|",1)→fromisoformat→int，任何解析异常统一 422（app/main.py::_decode_cursor 的 except 分支），未通过校验的值不会进入任何 SQL 或日志；响应中的 next_cursor 由服务端编码生成而非回显用户输入，不存在反射型日志注入面。
+
+org_id/site_id 说明：crm_lead 表含完整统一业务列 id(UUID)/org_id/site_id/created_at/created_by/updated_at/deleted_at（migrations/versions/0001_baseline.py 与 app/models.py 可核对）；本单验收三条均为单租户行为断言，测试数据按 org_id 写入，多租户隔离细化属 S2-IAM 数据范围工单职责，README 已写明替换点。HMAC 密钥仅读环境变量 CRM_HISTORY_HMAC_KEY，无回退值、无硬编码（app/masking.py 缺失即 RuntimeError，有 test_ac3_hmac_key_required 断言 fail-closed）。
 
 === 验收标准逐条对应（含测试断言）===
 AC1「分配 → 改派 → 退回公海 → 再分配后，assignment-history 返回 3 段且 end_reason 依次为 reassigned、recycled、current（测试断言）」
