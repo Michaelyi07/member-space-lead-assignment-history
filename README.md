@@ -16,11 +16,14 @@
 
 Python 3.11+ / FastAPI / SQLAlchemy 2 / Alembic / PostgreSQL 16（订单统一技术约定）。
 
+自包含启动（零手工配置，一条命令起 PG16）：
+
 ```bash
+docker compose up -d          # 起 PostgreSQL 16 @ localhost:5433（postgres/postgres）
+export CRM_HISTORY_DATABASE_URL='postgresql+psycopg2://postgres:postgres@127.0.0.1:5433/crm_history_2888'
+export CRM_HISTORY_HMAC_KEY='<任意非空字符串，本仓库不含任何真实密钥>'
+export CRM_HISTORY_TEST_BASE_URL='postgresql+psycopg2://postgres:postgres@127.0.0.1:5433/postgres'
 pip install -r requirements.txt
-export CRM_HISTORY_DATABASE_URL='postgresql+psycopg2://<user>:<pass>@<host>:5433/<db>'
-export CRM_HISTORY_HMAC_KEY='<运行环境注入，本仓库不含任何真实密钥>'
-export CRM_HISTORY_TEST_BASE_URL='postgresql+psycopg2://<user>:<pass>@<host>:5433/postgres'
 python -m pytest -v
 ```
 

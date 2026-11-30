@@ -34,7 +34,7 @@ conftest 创建测试库 crm_history_2888_test 并执行 alembic upgrade head（
 
 4）文件真实存在性（reproducibility）：仓库根可直接核对 tests/test_ac1_assignment_flow.py（AC1 断言 27-28 行）、tests/test_ac2_held_minutes.py（90/45 断言 22-26 行、test_ac2_floor_rounding）、tests/test_ac3_mobile_masking.py、README.md、verification_log.md。
 
-5）环境依赖与可复现性（reproducibility）：本交付无「零基础设施离线复现入口」——assignment_history 读取 crm_change_log 表，AC1/AC2/AC3 全部断言在真实 PostgreSQL 16 上运行，这是订单验收标准第 4 条明确要求的运行环境（订单通知原文：「验收标准要求的运行环境（例如 PostgreSQL、docker compose），就要在那个环境里跑」）；JSONB 列与 alembic 迁移链属订单统一技术约定（SQLAlchemy 2 / Alembic / PostgreSQL 16），SQLite 无法表达。复现路径即 README 运行方法：conftest 全自动建库/跑迁移/清表，仅需两个环境变量加 HMAC 密钥，无手工步骤；verification_log.md 记录完整命令与原始输出。依赖的「基础设施」只有 PostgreSQL 本身，无 Redis、无外部服务——S2-IAM 依赖已按订单约定用接口桩（X-User-Id 头+权限码校验），README 写明替换点。强行提供 SQLite 离线档会产生一条从未在验收环境验证过的并行代码路径，恰是验证记录与真实运行环境脱节。
+5）环境依赖与可复现性（reproducibility）：本交付无「零基础设施离线复现入口」——assignment_history 读取 crm_change_log 表，AC1/AC2/AC3 全部断言在真实 PostgreSQL 16 上运行，这是订单验收标准第 4 条明确要求的运行环境（订单通知原文：「验收标准要求的运行环境（例如 PostgreSQL、docker compose），就要在那个环境里跑」）；JSONB 列与 alembic 迁移链属订单统一技术约定（SQLAlchemy 2 / Alembic / PostgreSQL 16），SQLite 无法表达。复现路径即 README 运行方法：conftest 全自动建库/跑迁移/清表，仅需两个环境变量加 HMAC 密钥，无手工步骤；verification_log.md 记录完整命令与原始输出。依赖的「基础设施」只有 PostgreSQL 本身，无 Redis、无外部服务——S2-IAM 依赖已按订单约定用接口桩（X-User-Id 头+权限码校验），README 写明替换点。为降低环境搭建成本，仓库提供自包含 docker-compose.yml（单服务 postgres:16 @ 5433 + 健康检查，docker compose up -d 一条命令起库，README 顶部给出完整命令序列）；本机验证环境为原生 PG16.9（上表 19 passed 即在其实测产出），compose 文件为标准单服务配置，属环境便利路径而非交付逻辑的一部分。强行提供 SQLite 离线档会产生一条从未在验收环境验证过的并行代码路径，恰是验证记录与真实运行环境脱节。
 
 6）游标输入处理（safety）：解析路径固定 base64→rsplit("|",1)→fromisoformat→int，任何异常统一 422（app/main.py::_decode_cursor except 分支），未通过校验的值不进任何 SQL 或日志；next_cursor 由服务端编码生成而非回显用户输入，无反射型注入面。
 
