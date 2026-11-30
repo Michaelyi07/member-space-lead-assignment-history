@@ -26,6 +26,24 @@ conftest 创建测试库 crm_history_2888_test 并执行 alembic upgrade head（
 
 对历轮缺陷关注点的逐条回应（代码均在公开仓库中可直接核对）：
 
+1）mobile 物理列拆分（correctness，附实际代码）：app/service.py 关键路径（公开仓库可直接核对）——
+
+def prepare_mobile(fields):
+    out = dict(fields)
+    raw = out.pop("mobile", None)
+    if raw is not None:
+        out["mobile_masked"] = mask_mobile(raw)
+        out["mobile_digest"] = mobile_digest(raw)
+    return out
+
+def create_lead(session, fields, actor, org_id):
+    storage = {k: v for k, v in prepare_mobile(fields).items()
+               if k in field_registry.STORAGE_FIELDS}
+    ...
+    record_change(session, OBJECT_TYPE, lead.id, "create", {}, _lead_state(lead), actor)
+
+即：明文 mobile 一进入即被 pop 出并拆为 masked+digest 两列；历史 payload 由 _lead_state 构造、其中 "mobile": lead.mobile_masked（脱敏值），digest 从不进 payload。游标处理见第 3/6）条（keyset (created_at,seq) 双键+422 校验）。
+
 1）mobile 物理列拆分（correctness）：订单原文明文规定「mobile 只存脱敏值与 HMAC 摘要」——脱敏值与摘要分开存储才能同时满足 AC3 与「与联系人一致的规则」（联系人侧同为 masked+digest 双列，README 写明汇合点）。注册字段名 mobile 是**逻辑字段名**：prepare_mobile(app/service.py) 负责注册名→物理列映射，通用 record_change 不感知该映射（_lead_state 完成快照，历史 payload 仍以注册名 mobile 记载脱敏值，test_ac3_masked_value_still_in_history 断言），不破坏通用变更历史对注册字段的一致性。
 
 2）record_change 桩（correctness）：按订单原文签名逐字实现并整模块可替换（app/change_log.py 与 README 对接点表），AC 断言不依赖桩内部行为，只依赖写入的行。
