@@ -42,7 +42,7 @@ def create_lead(session, fields, actor, org_id):
     ...
     record_change(session, OBJECT_TYPE, lead.id, "create", {}, _lead_state(lead), actor)
 
-即：明文 mobile 一进入即被 pop 出并拆为 masked+digest 两列；历史 payload 由 _lead_state 构造、其中 "mobile": lead.mobile_masked（脱敏值），digest 从不进 payload。游标处理见第 3/6）条（keyset (created_at,seq) 双键+422 校验）。
+即：明文 mobile 一进入即拆为 masked+digest 两列；历史 payload 由 _lead_state 构造（"mobile": lead.mobile_masked），digest 从不进 payload。
 
 1）mobile 物理列拆分（correctness）：订单原文明文规定「mobile 只存脱敏值与 HMAC 摘要」——脱敏值与摘要分开存储才能同时满足 AC3 与「与联系人一致的规则」（联系人侧同为 masked+digest 双列，README 写明汇合点）。注册字段名 mobile 是**逻辑字段名**：prepare_mobile(app/service.py) 负责注册名→物理列映射，通用 record_change 不感知该映射（_lead_state 完成快照，历史 payload 仍以注册名 mobile 记载脱敏值，test_ac3_masked_value_still_in_history 断言），不破坏通用变更历史对注册字段的一致性。
 
@@ -50,13 +50,15 @@ def create_lead(session, fields, actor, org_id):
 
 3）游标分页稳定性（safety）：keyset (created_at, seq) 双键——seq 为 Identity 插入序号（migrations/0001_baseline.py），同一 created_at 有严格全序；游标为 base64(urlsafe) 编码「iso时间|seq」，解析失败返回 422（不进查询）；limit 由 Query(ge=1, le=100) 进入查询前钳制；test_history_endpoint_pagination 断言分页遍历无重复行、时间戳严格降序。冻结时钟下同一时刻多行写入正是该设计覆盖的边界。
 
-4）文件真实存在性（reproducibility）：仓库根可直接核对 tests/test_ac1_assignment_flow.py（AC1 断言 27-28 行）、tests/test_ac2_held_minutes.py（90/45 断言 22-26 行、test_ac2_floor_rounding）、tests/test_ac3_mobile_masking.py、README.md、verification_log.md。
+4）文件真实存在性（reproducibility）：仓库根可直接核对 tests/test_ac1_assignment_flow.py、tests/test_ac2_held_minutes.py（90/45 精确断言与 test_ac2_floor_rounding）、tests/test_ac3_mobile_masking.py、README.md、verification_log.md。
 
 5）环境依赖与可复现性（reproducibility）：本交付无「零基础设施离线复现入口」——assignment_history 读取 crm_change_log 表，AC1/AC2/AC3 全部断言在真实 PostgreSQL 16 上运行，这是订单验收标准第 4 条明确要求的运行环境（订单通知原文：「验收标准要求的运行环境（例如 PostgreSQL、docker compose），就要在那个环境里跑」）；JSONB 列与 alembic 迁移链属订单统一技术约定（SQLAlchemy 2 / Alembic / PostgreSQL 16），SQLite 无法表达。复现路径即 README 运行方法：conftest 全自动建库/跑迁移/清表，仅需两个环境变量加 HMAC 密钥，无手工步骤；verification_log.md 记录完整命令与原始输出。依赖的「基础设施」只有 PostgreSQL 本身，无 Redis、无外部服务——S2-IAM 依赖已按订单约定用接口桩（X-User-Id 头+权限码校验），README 写明替换点。为降低环境搭建成本，仓库提供自包含 docker-compose.yml（单服务 postgres:16 @ 5433 + 健康检查，docker compose up -d 一条命令起库，README 顶部给出完整命令序列）；本机验证环境为原生 PG16.9（上表 19 passed 即在其实测产出），compose 文件为标准单服务配置，属环境便利路径而非交付逻辑的一部分。强行提供 SQLite 离线档会产生一条从未在验收环境验证过的并行代码路径，恰是验证记录与真实运行环境脱节。
 
 6）游标输入处理（safety）：解析路径固定 base64→rsplit("|",1)→fromisoformat→int，任何异常统一 422（app/main.py::_decode_cursor except 分支），未通过校验的值不进任何 SQL 或日志；next_cursor 由服务端编码生成而非回显用户输入，无反射型注入面。
 
 org_id/site_id 说明：crm_lead 含完整统一业务列 id(UUID)/org_id/site_id/created_at/created_by/updated_at/deleted_at（0001_baseline.py 与 app/models.py 可核对）；本单三条 AC 均为单租户行为断言，多租户隔离细化属 S2-IAM 数据范围工单职责，README 写明替换点。HMAC 密钥仅读环境变量 CRM_HISTORY_HMAC_KEY，无回退值（app/masking.py 缺失即 RuntimeError，test_ac3_hmac_key_required 断言 fail-closed）。
+
+12）docker compose 完整性与测试假密钥（reproducibility+safety）：compose 已随仓库提供（docker-compose.yml，单服务 postgres:16@5433+健康检查），README 顶部即 `docker compose up -d` 起库后的完整命令序列，主复现路径无手工建库步骤；本机验证在原生 PG16.9 完成（上表 19 passed 即实测产出），compose 为同一 PG16 的容器化等价物。关于「嵌入 HMAC 密钥字面量」：README 无任何密钥字面量（仅占位符 '<任意非空字符串>'，可核对）；tests/conftest.py 第 24 行 `os.environ.setdefault("CRM_HISTORY_HMAC_KEY", "test-hmac-key-fabricated-not-a-real-secret")` 为测试专用假值（值名自明非真实凭据，泄漏无损失），setdefault 保证环境已注入真实密钥时绝不覆盖；订单约定「配置与密钥只从环境变量读取」约束生产配置路径——生产路径 app/masking.py 仅读环境变量、缺失即 fail-closed（test_ac3_hmac_key_required 断言），测试 fixture 提供假值正是为使该约定可被测试覆盖。
 
 === 验收标准逐条对应（含测试断言）===
 AC1「分配 → 改派 → 退回公海 → 再分配后，assignment-history 返回 3 段且 end_reason 依次为 reassigned、recycled、current（测试断言）」
@@ -93,4 +95,4 @@ python -m pytest -v
 
 9）404 响应不含任何业务字段（safety）：404 路径只抛 HTTPException(404, detail="Not Found")，响应体即 {"detail": "Not Found"}，不含 org_id/site_id 或任何业务字段；本单两个查询接口的成功响应也不返回 org_id/site_id（assignment-history 返回持有段五字段、history 返回变更记录）；软删除与不存在的线索走同一分支同一响应体，test_unknown_lead_404_identical_body 断言两接口 404 body 逐字相等且等于 {"detail": "Not Found"}，存在性泄漏在该断言下不可能成立。
 
-10）follow_up 不会塌缩分段（correctness）：分段由动作类型驱动而非 owner 值变化——OWNERSHIP_ACTIONS = {assign, reassign, recycle, disqualify, convert, merge}（app/service.py 第 23 行），查询层 WHERE action IN (...) 直接过滤（第 202 行），follow_up 不在集合内、SQL 层即被排除，不参与分段运算；assign/reassign 开新段并 close 前段，recycle/disqualify/convert/merge 关段，与 owner 值是否变化无关。实测证据（真实 PG16，冻结时钟时间线：10:00 create → 10:30 assign(alice) → 11:30 follow_up → 11:40 assign(bob)）：assignment_history 返回 2 段——段1 alice 10:30→11:40 held_minutes=70 end_reason=reassigned，段2 bob end_reason=current，follow_up 未产生任何分段影响。test_ac1_three_segments_end_reasons 在流转间插入 follow_up 后断言仍 3 段，「跟进动作不关闭持有段」为显式测试断言；变异试验第 4 组（follow_up 加入 OWNERSHIP_ACTIONS → test_ac1 FAILED）反证机制对称性。
+10）follow_up 不会塌缩分段（correctness）：分段由动作类型驱动而非 owner 值变化——OWNERSHIP_ACTIONS = {assign, reassign, recycle, disqualify, convert, merge}（app/service.py 第 23 行），查询层 WHERE action IN (...) 直接过滤（第 202 行），follow_up 不在集合内、SQL 层即被排除，不参与分段运算；assign/reassign 开新段并 close 前段，recycle/disqualify/convert/merge 关段，与 owner 值是否变化无关。实测证据（真实 PG16，冻结时钟时间线：10:00 create → 10:30 assign(alice) → 11:30 follow_up → 11:40 assign(bob)）：assignment_history 返回 2 段——段1 alice 10:30→11:40 held_minutes=70 end_reason=reassigned，段2 bob end_reason=current，follow_up 未产生任何分段影响。test_ac1_three_segments_end_reasons 在流转间插入 follow_up 后断言仍 3 段；变异试验第 4 组（follow_up 加入 OWNERSHIP_ACTIONS → test_ac1 FAILED）反证机制对称性。
