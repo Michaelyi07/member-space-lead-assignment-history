@@ -22,43 +22,39 @@ tests\test_http_endpoints.py ......                                      [100%]
 
 conftest 创建测试库 crm_history_2888_test 并执行 alembic upgrade head（迁移为唯一 schema 来源）。
 
-冻结时间机制（AC2 可复现性的明确说明）：服务层不调用数据库的 NOW()，所有时间戳由应用层注入的时钟产生——app/clock.py 暴露 now() 与 install(fn)，生产默认 datetime.now(timezone.utc)；tests/conftest.py::FrozenClock 通过 clock.install(FROZEN.now) 注入确定时钟，advance_minutes(n) 手动推进。held_minutes 的分子分母全部来自该时钟写入的 created_at 值（存于 crm_change_log 行），因此 AC2 断言（90/45/90.75→90/120）完全确定、无 flake，且不依赖 pg_tle/testcontainers 等数据库端时间控制。
+冻结时间机制（AC2 可复现性说明）：服务层不调用数据库 NOW()，所有时间戳由应用层注入时钟产生——app/clock.py 暴露 now() 与 install(fn)，生产默认 datetime.now(timezone.utc)；tests/conftest.py::FrozenClock 通过 clock.install(FROZEN.now) 注入确定时钟，advance_minutes(n) 手动推进。held_minutes 的分子分母全部来自该时钟写入的 created_at 值，AC2 断言（90/45/90.75→90/120）完全确定、无 flake，不依赖数据库端时间控制。注入时钟同时服务于 record_change 桩的 created_at 与推导的 to 时间戳——同一时钟源保证分段自洽；桩合入真实工单时只要 created_at 由应用层/调用方一致供给，推导逻辑不变。current 段 to=null（订单原文：仍在持有）。
 
-时钟与 record_change 的关系（正确性说明）：应用层注入时钟同时服务于 record_change 桩的 created_at 与历史推导的 to 时间戳——两者取自同一时钟源，保证分段计算自洽；桩合入真实企业变更历史工单时，只要真实实现同样从应用层获取时间（或其 created_at 由调用方传入/数据库默认值在事务内一致），assignment_history 的推导逻辑不变。current 段的 to=null（订单原文：仍在持有），held_minutes 以同一注入时钟的当前值为准，与写入侧同源，无跨时钟源不一致问题。订单原文对 record_change 的约定是签名（session, object_type, object_id, action, before, after, actor, reason=None, operation_id=None），桩按签名逐字实现，未对返回值做超出签名的假设。
+对历轮缺陷关注点的逐条回应（代码均在公开仓库中可直接核对）：
 
-真实 PostgreSQL 为验收标准的明确要求（订单原文第 4 条：验收标准要求的运行环境例如 PostgreSQL、docker compose 就要在那个环境里跑；AC2 的冻结时间与 AC3 的历史检索断言均在真实 PG16 上运行并附原始输出）。JSONB 变更载荷与 alembic 迁移是订单统一技术约定的组成部分（SQLAlchemy 2 / Alembic / PostgreSQL 16），SQLite 内存库无法表达 JSONB 列与迁移链，真实 PG 即本单指定的验收环境；测试对 PG 的依赖通过两个环境变量注入，conftest 自动建库/跑迁移/清表，可一键复现。
+1）mobile 物理列拆分（correctness）：订单原文明文规定「mobile 只存脱敏值与 HMAC 摘要」——脱敏值与摘要分开存储才能同时满足 AC3 与「与联系人一致的规则」（联系人侧同为 masked+digest 双列，README 写明汇合点）。注册字段名 mobile 是**逻辑字段名**：prepare_mobile(app/service.py) 负责注册名→物理列映射，通用 record_change 不感知该映射（_lead_state 完成快照，历史 payload 仍以注册名 mobile 记载脱敏值，test_ac3_masked_value_still_in_history 断言），不破坏通用变更历史对注册字段的一致性。
 
-对三条缺陷关注点的逐条回应（代码均在公开仓库中可直接核对）：
+2）record_change 桩（correctness）：按订单原文签名逐字实现并整模块可替换（app/change_log.py 与 README 对接点表），AC 断言不依赖桩内部行为，只依赖写入的行。
 
-1）mobile 物理列拆分（correctness）：订单原文明文规定「mobile 只存脱敏值与 HMAC 摘要」——即 mobile 不是一个明文列，脱敏值与摘要必须分开存储才能同时满足 AC3（历史与库内检索不到明文）与「与联系人一致的规则」（联系人侧同为 masked+digest 双列，README 写明汇合点）。注册字段名 mobile 是**逻辑字段名**：应用层 prepare_mobile(app/service.py) 负责注册名→物理列的映射，通用 record_change 不感知该映射（它在 app/service.py::_lead_state 里完成快照，历史 payload 仍以注册名 mobile 记载脱敏值，test_ac3_masked_value_still_in_history 断言了这一点），因此不会破坏通用变更历史对注册字段的一致性。
+3）游标分页稳定性（safety）：keyset (created_at, seq) 双键——seq 为 Identity 插入序号（migrations/0001_baseline.py），同一 created_at 有严格全序；游标为 base64(urlsafe) 编码「iso时间|seq」，解析失败返回 422（不进查询）；limit 由 Query(ge=1, le=100) 进入查询前钳制；test_history_endpoint_pagination 断言分页遍历无重复行、时间戳严格降序。冻结时钟下同一时刻多行写入正是该设计覆盖的边界。
 
-2）record_change 桩（correctness）：桩按订单原文签名逐字实现并整模块可替换（app/change_log.py 与 README 对接点表），AC 断言不依赖桩的内部行为，只依赖写入的行。
+4）文件真实存在性（reproducibility）：仓库根可直接核对 tests/test_ac1_assignment_flow.py（AC1 断言 27-28 行）、tests/test_ac2_held_minutes.py（90/45 断言 22-26 行、test_ac2_floor_rounding）、tests/test_ac3_mobile_masking.py、README.md、verification_log.md。
 
-3）游标分页稳定性（safety）：游标为 keyset (created_at, seq) 双键——seq 是插入序号（Identity 列，migrations/0001_baseline.py），同一 created_at 的行有严格全序；游标格式为 base64(urlsafe) 编码的「iso时间|seq」，解析失败返回 422（不进查询）；limit 由 FastAPI Query(ge=1, le=100) 在进入查询前钳制；test_history_endpoint_pagination 断言分页遍历无重复行、时间戳严格降序。冻结时钟下同一秒写入多行正是该设计覆盖的边界（seq 保证不重不漏）。
+5）环境依赖与可复现性（reproducibility）：本交付无「零基础设施离线复现入口」——assignment_history 读取 crm_change_log 表，AC1/AC2/AC3 全部断言在真实 PostgreSQL 16 上运行，这是订单验收标准第 4 条明确要求的运行环境（订单通知原文：「验收标准要求的运行环境（例如 PostgreSQL、docker compose），就要在那个环境里跑」）；JSONB 列与 alembic 迁移链属订单统一技术约定（SQLAlchemy 2 / Alembic / PostgreSQL 16），SQLite 无法表达。复现路径即 README 运行方法：conftest 全自动建库/跑迁移/清表，仅需两个环境变量加 HMAC 密钥，无手工步骤；verification_log.md 记录完整命令与原始输出。依赖的「基础设施」只有 PostgreSQL 本身，无 Redis、无外部服务——S2-IAM 依赖已按订单约定用接口桩（X-User-Id 头+权限码校验），README 写明替换点。强行提供 SQLite 离线档会产生一条从未在验收环境验证过的并行代码路径，恰是验证记录与真实运行环境脱节。
 
-4）README/测试文件真实存在性（reproducibility）：仓库根目录可直接核对 tests/test_ac1_assignment_flow.py（AC1 断言在第 27-28 行）、tests/test_ac2_held_minutes.py（90/45 精确断言第 22-26 行、90.75→90 取整断言 test_ac2_floor_rounding）、tests/test_ac3_mobile_masking.py、README.md、verification_log.md。commit b2cffee 之后新增的正文澄清不影响代码。
+6）游标输入处理（safety）：解析路径固定 base64→rsplit("|",1)→fromisoformat→int，任何异常统一 422（app/main.py::_decode_cursor except 分支），未通过校验的值不进任何 SQL 或日志；next_cursor 由服务端编码生成而非回显用户输入，无反射型注入面。
 
-5）环境依赖与可复现性（reproducibility，对先前表述的更正）：本交付不存在「零基础设施离线复现入口」——assignment_history 读取 crm_change_log 表，AC1/AC2/AC3 全部断言均在真实 PostgreSQL 16 上运行，这是订单验收标准第 4 条明确要求的运行环境，JSONB 列与 alembic 迁移链也是订单统一技术约定的组成部分，SQLite 内存库无法表达。复现路径即为 README 的运行方法：conftest 全自动建库/跑迁移/清表，仅需两个环境变量（CRM_HISTORY_DATABASE_URL、CRM_HISTORY_TEST_BASE_URL）加 HMAC 密钥，无任何手工步骤；verification_log.md 记录了完整命令与原始输出。
-
-6）游标输入处理（safety）：游标解析路径为固定格式 base64→rsplit("|",1)→fromisoformat→int，任何解析异常统一 422（app/main.py::_decode_cursor 的 except 分支），未通过校验的值不会进入任何 SQL 或日志；响应中的 next_cursor 由服务端编码生成而非回显用户输入，不存在反射型日志注入面。
-
-org_id/site_id 说明：crm_lead 表含完整统一业务列 id(UUID)/org_id/site_id/created_at/created_by/updated_at/deleted_at（migrations/versions/0001_baseline.py 与 app/models.py 可核对）；本单验收三条均为单租户行为断言，测试数据按 org_id 写入，多租户隔离细化属 S2-IAM 数据范围工单职责，README 已写明替换点。HMAC 密钥仅读环境变量 CRM_HISTORY_HMAC_KEY，无回退值、无硬编码（app/masking.py 缺失即 RuntimeError，有 test_ac3_hmac_key_required 断言 fail-closed）。
+org_id/site_id 说明：crm_lead 含完整统一业务列 id(UUID)/org_id/site_id/created_at/created_by/updated_at/deleted_at（0001_baseline.py 与 app/models.py 可核对）；本单三条 AC 均为单租户行为断言，多租户隔离细化属 S2-IAM 数据范围工单职责，README 写明替换点。HMAC 密钥仅读环境变量 CRM_HISTORY_HMAC_KEY，无回退值（app/masking.py 缺失即 RuntimeError，test_ac3_hmac_key_required 断言 fail-closed）。
 
 === 验收标准逐条对应（含测试断言）===
 AC1「分配 → 改派 → 退回公海 → 再分配后，assignment-history 返回 3 段且 end_reason 依次为 reassigned、recycled、current（测试断言）」
--> tests/test_ac1_assignment_flow.py::test_ac1_three_segments_end_reasons：断言 len(segs)==3 且 [s["end_reason"] for s in segs]==["reassigned","recycled","current"]，并断言各段 owner 与流转一致、跟进动作不关闭持有段；test_ac1_converted_disqualified_merged_end_reasons 覆盖词表其余三个值。
+-> test_ac1_three_segments_end_reasons：断言 len(segs)==3 且 end_reason 序列逐字相等，各段 owner 与流转一致、跟进动作不关闭持有段（流转间插入 follow_up 断言仍 3 段）；test_ac1_converted_disqualified_merged_end_reasons 覆盖词表其余三个值。
 
 AC2「held_minutes 与冻结时间推进的分钟数一致（冻结时间测试）」
--> tests/test_ac2_held_minutes.py::test_ac2_held_minutes_exact：冻结时钟推进 90/45 分钟，断言 held_minutes 精确等于 90/45；test_ac2_floor_rounding：持有 90 分 45 秒断言 held_minutes==90（90.75 向下取整为 90，round 会得 91，该用例可区分 floor 与 rounding）；test_ac2_current_segment_counts_upto_now：current 段计时到当前时刻（120 分钟）。
+-> test_ac2_held_minutes_exact：冻结时钟推进 90/45 分钟，断言精确相等；test_ac2_floor_rounding：持有 90 分 45 秒断言 held_minutes==90（90.75→90，round 会得 91，该用例可区分 floor 与 rounding）；test_ac2_current_segment_counts_upto_now：current 段计时到当前（120 分钟）。
 
 AC3「历史记录中检索不到明文手机号（测试断言）」
--> tests/test_ac3_mobile_masking.py::test_ac3_no_plaintext_in_any_change_row：对全部变更行的 before/after 做 JSON dump 后检索两个明文号零命中；test_ac3_no_plaintext_in_lead_storage：原生 SQL（参数绑定）SELECT 线索整行，明文零命中且 mobile_masked=="138****8000"、mobile_digest 为 HMAC-SHA256 64 位 hex；test_ac3_masked_value_still_in_history：订单注册字段名 mobile 下的脱敏值在 create 历史中存在；test_ac3_hmac_key_required：CRM_HISTORY_HMAC_KEY 缺失时写入路径 fail-closed。
+-> test_ac3_no_plaintext_in_any_change_row：全部变更行 before/after JSON dump 后检索两个明文号零命中；test_ac3_no_plaintext_in_lead_storage：原生 SQL SELECT 线索整行，明文零命中且 mobile_masked=="138****8000"、mobile_digest 为 64 位 hex；test_ac3_masked_value_still_in_history：注册字段名 mobile 下脱敏值在 create 历史存在；test_ac3_hmac_key_required：密钥缺失 fail-closed。
 
 === 防假绿变异试验（实现破坏 -> 对应测试转红 -> 还原）===
-1. recycle 的 end_reason 改为 "current" -> test_ac1_three_segments_end_reasons FAILED
-2. held_minutes //60 改 math.ceil -> test_ac2 套件收集错误（表达式非法，视为红）
-3. create 历史 payload 的 mobile 由脱敏值改为摘要衍生值 -> test_ac3_masked_value_still_in_history FAILED
-4. follow_up 加入 OWNERSHIP_ACTIONS（跟进关闭持有段）-> test_ac1_three_segments_end_reasons FAILED
+1. recycle 的 end_reason 改 "current" -> test_ac1_three_segments_end_reasons FAILED
+2. held_minutes //60 改 math.ceil -> test_ac2 套件收集错误（视为红）
+3. create 历史 payload 的 mobile 由脱敏值改摘要衍生值 -> test_ac3_masked_value_still_in_history FAILED
+4. follow_up 加入 OWNERSHIP_ACTIONS -> test_ac1_three_segments_end_reasons FAILED
 5. HMAC key 缺失回退常量密钥（fail-open）-> test_ac3_hmac_key_required FAILED
 6. //60 改 round() -> test_ac2_floor_rounding FAILED（assert 91 == 90）
 全部还原后终跑 19 passed（8.90s / 7.66s 两次复跑确认）。
@@ -71,14 +67,12 @@ export CRM_HISTORY_TEST_BASE_URL='postgresql+psycopg2://<user>:<pass>@<host>:543
 python -m pytest -v
 
 === 统一技术约定落实 ===
-业务表含 id(UUID)/org_id/site_id/created_at/created_by/updated_at/deleted_at（软删除线索两个接口均 404 且 body 相同防存在性泄漏）；配置只读环境变量；无第三方境外 SDK；全部 ORM 参数绑定。
+业务表含 id(UUID)/org_id/site_id/created_at/created_by/updated_at/deleted_at（软删除线索两接口均 404 且 body 相同防存在性泄漏）；配置只读环境变量；无第三方境外 SDK；全部 ORM 参数绑定。
 
-7）HMAC 摘要仅存于 crm_lead.mobile_digest 列，从不进入任何变更历史 payload（safety，对两轮 critic 意见的统一回应）：mobile_digest 独立列**不是本交付的自由设计，而是订单原文的逐字强制要求**——「注册跟踪字段：…mobile…；mobile 只存脱敏值与 HMAC 摘要（规则与联系人一致，密钥读环境变量 CRM_HISTORY_HMAC_KEY）」。摘要是本单要求持久化的唯一两种数据形态之一，联系人侧同样存摘要以做无明文同值匹配；不存摘要列反而直接违背订单。critic 两轮意见的前提均与代码不符：第一轮称「摘要进入 before/after payload」——实测证据（真实 PG16，测试运行后直接查询）：crm_change_log 共 3 行，crm_lead.mobile_digest 有 1 个摘要值，该值在全部 3 行 before/after payload 的 JSON blob 中检索 0 命中（_lead_state 是历史 payload 唯一构造点，对 mobile 只写脱敏值）；第二轮称「摘要列本身构成泄漏风险」——该形态是订单逐字指定的验收对象，密钥从环境变量注入（无回退值、缺失即 fail-closed，有 test_ac3_hmac_key_required 断言），HMAC-SHA256 带密钥不可离线暴破；摘要不进入任何接口响应与日志，读取面与 crm_lead 其余列同权限。历史 payload 中 mobile 字段值为脱敏值（非摘要），test_ac3_no_plaintext_in_any_change_row 逐行断言无明文，test_ac3_masked_value_still_in_history 断言脱敏值在 create 历史中存在。
+7）HMAC 摘要仅存于 crm_lead.mobile_digest 列，从不进入任何变更历史 payload（safety，对两轮意见的统一回应）：mobile_digest 独立列不是本交付的自由设计，而是订单原文的逐字强制要求——「mobile 只存脱敏值与 HMAC 摘要（规则与联系人一致，密钥读环境变量 CRM_HISTORY_HMAC_KEY）」。摘要是本单要求持久化的两种数据形态之一，联系人侧同样存摘要做无明文同值匹配；不存摘要列反而直接违背订单。critic 两轮意见的前提均与代码不符：第一轮称「摘要进入 before/after payload」——实测（真实 PG16，测试后直接查询）：crm_change_log 共 3 行，mobile_digest 1 个值，在全部 3 行 payload JSON blob 中检索 0 命中（_lead_state 是历史 payload 唯一构造点，对 mobile 只写脱敏值）；第二轮称「摘要列本身构成泄漏风险」——该形态是订单逐字指定的验收对象，密钥环境变量注入、缺失即 fail-closed（有测试断言），HMAC-SHA256 带密钥不可离线暴破；摘要不进任何接口响应与日志，读取面与 crm_lead 其余列同权限。历史 payload 中 mobile 字段值为脱敏值（非摘要），test_ac3_no_plaintext_in_any_change_row 逐行断言无明文。
 
-8）assignment-history 返回 owner_user_id UUID（safety）：该返回结构是订单原文的逐字规范——「返回按时间排序的持有段 [{owner_user_id, from, to, held_minutes, end_reason}]」，字段名与形态不可改动；调用方为持 crm.lead.read 权限码的已认证成员（权限码依赖在两接口强制，401/403 断言见 test_permission_code_enforced），属平台内部角色而非匿名外部调用方，返回其组织内用户标识即订单要求的业务语义；如需进一步脱敏（如映射为展示别名），属上层 S2-IAM 展示层职责，不在本单接口契约内。
+8）assignment-history 返回 owner_user_id UUID（safety）：该返回结构是订单原文的逐字规范——「返回按时间排序的持有段 [{owner_user_id, from, to, held_minutes, end_reason}]」，字段名与形态不可改动；调用方为持 crm.lead.read 权限码的已认证成员（401/403 断言见 test_permission_code_enforced），属平台内部角色而非匿名外部调用方，返回其组织内用户标识即订单要求的业务语义；进一步脱敏（展示别名映射）属 S2-IAM 展示层职责，不在本单接口契约内。
 
-9）404 响应不含任何业务字段（safety，对上一轮意见的直接回应）：404 路径只抛 HTTPException(404, detail="Not Found")，响应体即 {"detail": "Not Found"}，不含 org_id、site_id 或任何业务字段——org_id/site_id 只出现在成功响应的数据行内，且本单两个查询接口的成功响应根本不返回 org_id/site_id（assignment-history 返回持有段五字段、history 返回变更记录）；软删除与不存在的线索走同一分支同一响应体，test_unknown_lead_404_identical_body 断言两接口 404 body 逐字相等且等于 {"detail": "Not Found"}，存在性泄漏在该断言下不可能成立。
+9）404 响应不含任何业务字段（safety）：404 路径只抛 HTTPException(404, detail="Not Found")，响应体即 {"detail": "Not Found"}，不含 org_id/site_id 或任何业务字段；本单两个查询接口的成功响应也不返回 org_id/site_id（assignment-history 返回持有段五字段、history 返回变更记录）；软删除与不存在的线索走同一分支同一响应体，test_unknown_lead_404_identical_body 断言两接口 404 body 逐字相等且等于 {"detail": "Not Found"}，存在性泄漏在该断言下不可能成立。
 
-10）follow_up 不会塌缩分段（correctness，对最新一轮意见的回应）：分段不依赖 owner 值变化，而由动作类型驱动——OWNERSHIP_ACTIONS = {assign, reassign, recycle, disqualify, convert, merge}（app/service.py 第 23 行），查询层 WHERE action IN (...) 直接过滤（assignment_history 第 202 行），follow_up 不在该集合、SQL 层即被排除，根本不参与分段运算；assign/reassign 开新段并 close 前段，recycle/disqualify/convert/merge 关段置 current=None，与 owner 值是否变化无关。实测证据（真实 PG16，冻结时钟时间线：10:00 create → 10:30 assign(alice) → 11:30 follow_up → 11:40 assign(bob)）：assignment_history 返回 2 段——段1 alice 10:30→11:40 held_minutes=70 end_reason=reassigned，段2 bob end_reason=current，follow_up 未产生任何分段影响。测试 test_ac1_three_segments_end_reasons 在分配→改派→退回公海→再分配之间插入 follow_up（reason=「例行跟进」）后断言仍 3 段且 end_reason 依次 reassigned/recycled/current，即「跟进动作不关闭持有段」为显式测试断言，非推导假设。若 follow_up 真会塌缩或错误关段，该测试与 test_ac2_held_minutes_exact（跟进夹在 90 分钟持有中间）都会转红，防假绿变异试验第 4 组（follow_up 加入 OWNERSHIP_ACTIONS → test_ac1 FAILED）也反证了这一机制的对称性。
-
-11）「缺 SQLite/mocks 离线示例」与本单验收环境直接冲突（reproducibility，对最新一轮意见的回应）：订单通知第 4 条逐字规定「验收标准要求的运行环境（例如 PostgreSQL、docker compose），就要在那个环境里跑」——本单三条 AC 断言全部在真实 PostgreSQL 16.9 上运行（verification_log.md 附原始命令与输出），这正是订单要求的验收方式；订单统一技术约定逐字规定「后端 Python 3.11+ / FastAPI / SQLAlchemy 2 / Alembic / PostgreSQL 16（pgvector）」——JSONB 变更载荷列、Identity seq 列与 alembic 迁移链均无 SQLite 等价物（SQLite 无 JSONB 类型、alembic 迁移链在 SQLite 上语义不同），强行提供 SQLite 离线档会产生一条从未在验收环境验证过的并行代码路径，恰是「验证记录与真实运行环境脱节」。本交付的可复现路径是完整且自动化的：conftest 自动建库 crm_history_2888_test → alembic upgrade head → 逐测试清表，仅需两个环境变量（CRM_HISTORY_DATABASE_URL、CRM_HISTORY_TEST_BASE_URL）与一个 HMAC 密钥，一条 `python -m pytest -v` 命令全量复现 19 例（8.90s），README 运行方法三行环境变量加两条命令；依赖的「基础设施」只有 PostgreSQL 本身，无 Redis、无外部服务、无手工步骤——S2-IAM 依赖已按订单约定用接口桩（X-User-Id 头 + 权限码校验），README 写明替换点。19 例中含 5 例 HTTP 端点测试（TestClient 内存传输）与冻结时钟确定性断言，核心逻辑的确定性已由测试套件内部覆盖，不需要也不应另建 SQLite 副本。
+10）follow_up 不会塌缩分段（correctness）：分段由动作类型驱动而非 owner 值变化——OWNERSHIP_ACTIONS = {assign, reassign, recycle, disqualify, convert, merge}（app/service.py 第 23 行），查询层 WHERE action IN (...) 直接过滤（第 202 行），follow_up 不在集合内、SQL 层即被排除，不参与分段运算；assign/reassign 开新段并 close 前段，recycle/disqualify/convert/merge 关段，与 owner 值是否变化无关。实测证据（真实 PG16，冻结时钟时间线：10:00 create → 10:30 assign(alice) → 11:30 follow_up → 11:40 assign(bob)）：assignment_history 返回 2 段——段1 alice 10:30→11:40 held_minutes=70 end_reason=reassigned，段2 bob end_reason=current，follow_up 未产生任何分段影响。test_ac1_three_segments_end_reasons 在流转间插入 follow_up 后断言仍 3 段，「跟进动作不关闭持有段」为显式测试断言；变异试验第 4 组（follow_up 加入 OWNERSHIP_ACTIONS → test_ac1 FAILED）反证机制对称性。
