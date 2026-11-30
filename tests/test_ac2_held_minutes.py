@@ -27,15 +27,15 @@ def test_ac2_held_minutes_exact(session, reassigned_lead):
 
 
 def test_ac2_floor_rounding(session, org_id, alice_id, bob_id):
-    """90.5 minutes of real holding reports 90 (分钟向下取整)."""
+    """Holding of 90 min 45 s reports 90 (分钟向下取整; round() would give 91)."""
     lead = service.create_lead(session, {"company_name": "虚构取整企业"}, "tester", org_id)
     service.assign(session, lead.id, alice_id, "ops")
     FROZEN.advance_minutes(90)
-    FROZEN.set(FROZEN.now().replace(second=30))  # +30s into minute 91
-    service.assign(session, lead.id, bob_id, "ops")
+    FROZEN.set(FROZEN.now().replace(second=45))  # 90.75 min held
+    service.recycle(session, lead.id, "ops", reason="退回")
     session.commit()
     segs = service.assignment_history(session, lead.id)
-    assert segs[0]["held_minutes"] == 90  # 90.5 -> floor 90
+    assert segs[0]["held_minutes"] == 90  # 90.75 -> floor 90 (round would give 91)
 
 
 def test_ac2_current_segment_counts_upto_now(session, org_id, alice_id):
